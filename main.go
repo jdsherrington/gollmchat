@@ -4,13 +4,11 @@ import (
 	"fmt"
 	"os"
 	"strings"
-)
 
-import (
-	textinput "github.com/charmbracelet/bubbles/textinput"
+	textarea "github.com/charmbracelet/bubbles/textarea"
 	viewport "github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	lipgloss "github.com/charmbracelet/lipgloss"
 )
 
 var (
@@ -36,9 +34,9 @@ var (
 
 type model struct {
 	width, height int
-	history viewport.Model
-	input textinput.Model
-	messages []chatMsg
+	history       viewport.Model
+	input         textarea.Model
+	messages      []chatMsg
 }
 
 type chatMsg struct {
@@ -46,78 +44,111 @@ type chatMsg struct {
 	content string
 }
 
+func makeTextarea(width, height int) textarea.Model {
+	ta := textarea.New()
+	ta.Placeholder = "Say something..."
+	ta.Focus()
+	ta.CharLimit = 8192
+	ta.SetWidth(width)
+	ta.SetHeight(6)
+	ta.ShowLineNumbers = false
+	ta.Prompt = ""
+	ta.FocusedStyle.CursorLine = lipgloss.NewStyle()
+	ta.FocusedStyle.Base = lipgloss.NewStyle().
+		Padding(0).
+		Margin(0).
+		Border(lipgloss.Border{}).
+		Foreground(lipgloss.Color("15")).
+		Background(lipgloss.Color("0"))
+	ta.FocusedStyle.Placeholder = lipgloss.NewStyle().
+		Padding(0).
+		Margin(0).
+		Border(lipgloss.Border{}).
+		Foreground(lipgloss.Color("8")).
+		Background(lipgloss.Color("0"))
+	return ta
+}
+
 func initialModel() model {
-	ti := textinput.New()
-	ti.Placeholder = "Say something..."
-	ti.Focus()
-	ti.CharLimit = 256
-	ti.Width = 80
-
-	ti.PromptStyle = lipgloss.NewStyle().
-		Foreground(lipgloss.Color("7"))
-	
-	ti.PlaceholderStyle = lipgloss.NewStyle().
-		Foreground(lipgloss.Color("8"))
-
-	ti.TextStyle = lipgloss.NewStyle().
-		Foreground(lipgloss.Color("15"))
-
-	ti.CursorStyle = lipgloss.NewStyle().
-		Foreground(lipgloss.Color("0"))
-
-	vp := viewport.New(80, 20)
+	ta := makeTextarea(1, 1)
+	vp := viewport.New(1, 1)
 	vp.SetContent("")
-
 	return model{
-		history: vp,
-		input: ti,
+		history:  vp,
+		input:    ta,
 		messages: []chatMsg{},
 	}
 }
 
 // Init
 func (m model) Init() tea.Cmd {
-	return textinput.Blink
+	return textarea.Blink
 }
 
 // Update
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	switch msg := msg.(type) {
-	case tea.KeyMsg: // keypress event
-		switch msg.String() {
-		case "ctrl+c":
-			return m, tea.Quit
+	var cmd tea.Cmd
 
-		case "enter": // grab input text, append "you" and "bot" labels
+	switch msg := msg.(type) {
+	case tea.MouseMsg:
+		switch msg.Type {
+		case tea.MouseWheelUp:
+			m.history.LineUp(3)
+		case tea.MouseWheelDown:
+			m.history.LineDown(3)
+		}
+
+	case tea.KeyMsg:
+		switch {
+		case msg.Type == tea.KeyPgUp:
+			m.history.LineUp(m.history.Height / 2)
+		case msg.Type == tea.KeyPgDown:
+			m.history.LineDown(m.history.Height / 2)
+		case msg.Type == tea.KeyCtrlC:
+			return m, tea.Quit
+		case msg.Type == tea.KeyEnter && msg.Alt:
 			content := strings.TrimSpace(m.input.Value())
 			if content == "" {
 				return m, nil
 			}
-			m.messages = append( m.messages,
+			m.messages = append(
+				m.messages,
 				chatMsg{"user", content},
 				chatMsg{"bot", fakeReply(content)},
 			)
-			m.history.SetContent(m.renderHistory()) // set viewport's visible text
+			m.history.SetContent(m.renderHistory())
 			m.history.GotoBottom()
-			m.input.SetValue("") // clear input box
+
+			m.input.SetValue("")
+			m.input.Focus()
+			m.recalcHeights()
+			m.history.SetContent(m.renderHistory())
+			m.history.GotoBottom()
 			return m, nil
 		}
-	case tea.WindowSizeMsg: // window resize event
+
+	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
 
-		w := m.width
+		promptWidth := lipgloss.Width("> ")
+		sendWidth := lipgloss.Width("  ALT+ENTER")
+		avail := (m.width - 4) - (promptWidth + sendWidth)
+		if avail < 1 {
+			avail = 1
+		}
 
-		m.history.Width = w - 2
-		m.history.Height = m.height - 6
-
+		m.input.SetWidth(avail)
+		m.recalcHeights()
 		m.history.SetContent(m.renderHistory())
 		m.history.GotoBottom()
-		return m, nil
+
+		// trigger a redraw for the new width
+		var cmd tea.Cmd
+		m.input, cmd = m.input.Update(nil)
+		return m, cmd
 	}
 
-	// let textinput component handle all other messages
-	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
 	return m, cmd
 }
@@ -125,29 +156,45 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // View
 func (m model) View() string {
 	header := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("7")).
-		Bold(true).
-		Render("\n GOLLMCHAT ")
+		Foreground(lipgloss.Color("7")).Bold(true).
+		Render(" GOLLMCHAT ")
 
 	history := borderStyle.Copy().
-		Width(m.history.Width).
+		Width(m.width - 2). // keep consistent frame width
 		Render(m.history.View())
 
-	input := borderStyle.Copy().
-		Width(m.history.Width).
-		Render(m.input.View())
+	prompt := lipgloss.NewStyle().Foreground(lipgloss.Color("12")).Render("> ")
+	sendkey := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Render("  ALT+ENTER")
 
-	return lipgloss.JoinVertical(
-		lipgloss.Left,
-		header,
-		history,
-		input,
-	)
+	// measure components
+	promptWidth := lipgloss.Width(prompt)
+	sendWidth := lipgloss.Width(sendkey)
+
+	// compute remaining internal width for the textarea
+	// border eats 2 (sides), padding adds 2 more (we set 0,1)
+	usable := m.width - 2 - 2
+	avail := usable - (promptWidth + sendWidth)
+	if avail < 1 {
+		avail = 1
+	}
+
+	if m.input.Width() != avail {
+		m.input.SetWidth(avail)
+	}
+
+	taView := m.input.View()
+	row := lipgloss.JoinHorizontal(lipgloss.Top, prompt, taView, sendkey)
+
+	// match history width exactly
+	inputBox := borderStyle.Copy().
+		Width(m.width - 2).
+		Render(row)
+
+	return lipgloss.JoinVertical(lipgloss.Left, header, history, inputBox)
 }
 
-// Fake Bot Reply
 func fakeReply(s string) string {
-	return fmt.Sprintf("Hmm... you said “%s“? neat.", s)
+	return fmt.Sprintf("hmm... you said “%s“? neat.", s)
 }
 
 func (m model) renderHistory() string {
@@ -159,58 +206,63 @@ func (m model) renderHistory() string {
 }
 
 func renderMessage(width int, speaker, content string) string {
-    innerWidth := int(float64(width) * 0.66) - 7
-    if innerWidth < 20 {
-        innerWidth = width - 7
-    }
-
-    wrapped := smartWrap(content, innerWidth)
-
+	innerWidth := int(float64(width)*0.66) - 7
+	if innerWidth < 20 {
+		innerWidth = width - 7
+	}
+	wrapped := smartWrap(content, innerWidth)
 	var msg string
 	if speaker == "user" {
 		msg = userStyle.Render(wrapped)
-		return lipgloss.NewStyle().
-			Width(width).
-			Align(lipgloss.Right).
-			Render(msg)
+		return lipgloss.NewStyle().Width(width).Align(lipgloss.Right).Render(msg)
 	}
 	msg = botStyle.Render(wrapped)
-	return lipgloss.NewStyle().
-		Width(width).
-		Align(lipgloss.Left).
-		Render(msg)
+	return lipgloss.NewStyle().Width(width).Align(lipgloss.Left).Render(msg)
+}
+
+func (m *model) recalcHeights() {
+	hdrSize := 5
+	if m.height <= 0 {
+		return
+	}
+	inH := m.input.Height()
+	if inH < 1 {
+		inH = 1
+	}
+	if inH > 6 {
+		inH = 6
+	}
+	newHistH := m.height - (inH + hdrSize)
+	if newHistH < 5 {
+		newHistH = 5
+	}
+	m.history.Height = newHistH
+	m.history.Width = m.width - 2
 }
 
 func smartWrap(s string, limit int) string {
 	if limit <= 0 {
 		return s
 	}
-
 	runes := []rune(s)
 	var out strings.Builder
-
 	for i := 0; i < len(runes); {
 		lineLen := 0
 		lastSpace := -1
 		start := i
-
-		// collect up to the limit
 		for ; i < len(runes) && lineLen < limit; i++ {
 			if runes[i] == ' ' || runes[i] == '\t' {
 				lastSpace = i
 			}
 			lineLen++
 		}
-
 		end := i
 		if end < len(runes) && lastSpace > start {
 			end = lastSpace
-			i = lastSpace + 1 // skip the space
+			i = lastSpace + 1
 		}
-
 		segment := string(runes[start:end])
 		trimmed := strings.TrimRight(segment, " \t")
-
 		if i < len(runes) && lastSpace == -1 {
 			out.WriteString(trimmed)
 			out.WriteString("-\n")
@@ -219,8 +271,6 @@ func smartWrap(s string, limit int) string {
 			out.WriteRune('\n')
 		}
 	}
-
-	// chop one trailing newline if present
 	result := out.String()
 	if strings.HasSuffix(result, "\n") {
 		result = result[:len(result)-1]
@@ -229,7 +279,7 @@ func smartWrap(s string, limit int) string {
 }
 
 func main() {
-	p := tea.NewProgram(initialModel(), tea.WithAltScreen())
+	p := tea.NewProgram(initialModel(), tea.WithAltScreen(), tea.WithMouseAllMotion())
 	if _, err := p.Run(); err != nil {
 		fmt.Println("error:", err)
 		os.Exit(1)
